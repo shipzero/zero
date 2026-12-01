@@ -53,3 +53,6 @@ function safeParseSize(value: string, fallback: string): number {
 }
 
 export const MAX_BODY_BYTES = safeParseSize(process.env.MAX_BODY_SIZE ?? '100m', '100m')
+
+export const API_MAX_BODY_BYTES = 10 * 1024 * 1024
+export const WEBHOOK_MAX_BODY_BYTES = 1024 * 1024

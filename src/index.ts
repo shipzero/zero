@@ -1,5 +1,5 @@
 import { startApi } from './api.ts'
-import { managedDomains, renewExpiringCerts } from './certs.ts'
+import { managedDomains, renewExpiringCerts, secureCertsDir } from './certs.ts'
 import { pruneDanglingImages, startImagePruneInterval } from './docker.ts'
 import { API_PORT, CERT_RENEW_INTERVAL_MS, DOMAIN, IS_DEV, JWT_SECRET, TOKEN } from './env.ts'
 import { cleanupExpiredPreviews, startPreviewCleanupInterval } from './preview.ts'
@@ -26,7 +26,11 @@ if (!TOKEN) {
 
 if (!JWT_SECRET) {
   if (IS_DEV) {
-    console.warn('[warn] JWT_SECRET not set — API is unprotected')
+    console.warn(
+      TOKEN
+        ? '[warn] JWT_SECRET not set — the API rejects every request until it is set'
+        : '[warn] JWT_SECRET not set — API is unprotected'
+    )
   } else {
     console.error('[fatal] JWT_SECRET must be set in production')
     process.exit(1)
@@ -38,7 +42,19 @@ console.log('│   zero   │')
 console.log('└──────────┘')
 console.log(`[zero] ${IS_DEV ? 'dev' : `${VERSION} (production)`}`)
 
+// Log and keep serving after startup: a crash here takes every proxied app down
+let isReady = false
+process.on('uncaughtException', (err) => {
+  console.error('[zero] Uncaught exception:', err)
+  const isListenFailure = (err as NodeJS.ErrnoException).syscall === 'listen'
+  if (!isReady || isListenFailure) process.exit(1)
+})
+process.on('unhandledRejection', (reason) => {
+  console.error('[zero] Unhandled rejection:', reason)
+})
+
 loadState()
+secureCertsDir()
 restoreRoutes(getApps())
 
 void renewExpiringCerts(managedDomains(getApps(), DOMAIN))
@@ -65,6 +81,7 @@ if (DOMAIN) {
   updateProxyRoute(DOMAIN, API_PORT)
 }
 
+isReady = true
 console.log('[zero] ready')
 
 const GRACEFUL_TIMEOUT_MS = 10_000

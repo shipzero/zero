@@ -11,7 +11,9 @@ import {
   PROXY_REQUEST_TIMEOUT_MS,
   PROXY_WS_IDLE_TIMEOUT_MS
 } from './env.ts'
+import { getErrorMessage } from './errors.ts'
 import { isTLSEnabled } from './url.ts'
+import { isValidHostname } from './validate.ts'
 
 const MAX_CONNECTIONS = 1024
 const MAX_CONNECTIONS_PER_IP = 128
@@ -99,17 +101,10 @@ export function unrouteApp(app: { domains: string[]; hostPort?: number }) {
   }
 }
 
-function forwardTo(req: http.IncomingMessage, res: http.ServerResponse, targetPort: number) {
+function buildForwardHeaders(req: http.IncomingMessage): Record<string, string | string[] | undefined> {
   const clientIp = req.socket.remoteAddress ?? ''
   const forwardedFor = req.headers['x-forwarded-for']
   const isEncrypted = 'encrypted' in req.socket
-
-  const contentLength = Number.parseInt(req.headers['content-length'] ?? '', 10)
-  if (contentLength > MAX_BODY_BYTES) {
-    res.writeHead(413, { 'Content-Type': 'text/plain' })
-    res.end('Request entity too large')
-    return
-  }
 
   const headers: Record<string, string | string[] | undefined> = {}
   for (const [key, value] of Object.entries(req.headers)) {
@@ -118,6 +113,38 @@ function forwardTo(req: http.IncomingMessage, res: http.ServerResponse, targetPo
   headers['x-forwarded-for'] = forwardedFor ? `${forwardedFor}, ${clientIp}` : clientIp
   headers['x-real-ip'] = clientIp
   headers['x-forwarded-proto'] = isEncrypted ? 'https' : 'http'
+  return headers
+}
+
+function guarded(
+  handler: (req: http.IncomingMessage, res: http.ServerResponse) => void
+): (req: http.IncomingMessage, res: http.ServerResponse) => void {
+  return (req, res) => {
+    try {
+      handler(req, res)
+    } catch (err) {
+      console.error(`[proxy] Request failed: ${getErrorMessage(err)}`)
+      if (!res.headersSent) {
+        res.writeHead(500, { 'Content-Type': 'text/plain' })
+        res.end('Internal error')
+      } else {
+        res.destroy()
+      }
+    }
+  }
+}
+
+function forwardTo(req: http.IncomingMessage, res: http.ServerResponse, targetPort: number) {
+  const clientIp = req.socket.remoteAddress ?? ''
+
+  const contentLength = Number.parseInt(req.headers['content-length'] ?? '', 10)
+  if (contentLength > MAX_BODY_BYTES) {
+    res.writeHead(413, { 'Content-Type': 'text/plain' })
+    res.end('Request entity too large')
+    return
+  }
+
+  const headers = buildForwardHeaders(req)
 
   let receivedBytes = 0
   req.on('data', (chunk: Buffer) => {
@@ -185,9 +212,39 @@ function proxyRequest(req: http.IncomingMessage, res: http.ServerResponse) {
   forwardTo(req, res, port)
 }
 
-function proxyUpgrade(req: http.IncomingMessage, clientSocket: net.Socket, head: Buffer) {
+const RESPONSE_HEADERS_REPLACED_ON_CLOSE = new Set(['connection', 'keep-alive', 'transfer-encoding'])
+
+function writeRawResponse(
+  socket: net.Socket,
+  statusCode: number,
+  statusMessage: string,
+  headers: Array<[string, string]>
+): void {
+  const lines = headers.map(([key, value]) => `${key}: ${value}`).join('\r\n')
+  socket.write(`HTTP/1.1 ${statusCode} ${statusMessage}\r\n${lines}${lines ? '\r\n' : ''}\r\n`)
+}
+
+function rejectUpgrade(socket: net.Socket, statusCode: number, statusMessage: string): void {
+  if (socket.destroyed) return
+  if (socket.writable) {
+    writeRawResponse(socket, statusCode, statusMessage, [
+      ['Connection', 'close'],
+      ['Content-Length', '0']
+    ])
+  }
+  socket.destroy()
+}
+
+function rawHeaderPairs(rawHeaders: string[]): Array<[string, string]> {
+  const pairs: Array<[string, string]> = []
+  for (let i = 0; i + 1 < rawHeaders.length; i += 2) pairs.push([rawHeaders[i]!, rawHeaders[i + 1]!])
+  return pairs
+}
+
+/** Proxies an upgrade request (WebSockets). The raw tunnel only opens once the upstream answers 101. */
+function proxyUpgrade(req: http.IncomingMessage, clientSocket: net.Socket, head: Buffer, targetPort?: number) {
   const host = (req.headers.host ?? '').split(':')[0]
-  const port = resolveRoute(host)
+  const port = targetPort ?? resolveRoute(host)
 
   if (!port) {
     clientSocket.destroy()
@@ -197,32 +254,111 @@ function proxyUpgrade(req: http.IncomingMessage, clientSocket: net.Socket, head:
   const clientIp = req.socket.remoteAddress ?? ''
   console.log(`[proxy] ${clientIp} UPGRADE ${req.headers.host}${req.url}`)
 
-  const upstream = net.connect(port, '127.0.0.1', () => {
-    const reqLine = `${req.method} ${req.url} HTTP/${req.httpVersion}\r\n`
-    const headers = Object.entries(req.headers)
-      .map(([key, value]) => `${key}: ${Array.isArray(value) ? value.join(', ') : value}`)
-      .join('\r\n')
-
-    upstream.write(reqLine + headers + '\r\n\r\n')
-    if (head.length > 0) upstream.write(head)
-
-    upstream.pipe(clientSocket)
-    clientSocket.pipe(upstream)
-  })
-
-  function resetIdleTimeout(socket: net.Socket) {
-    socket.setTimeout(PROXY_WS_IDLE_TIMEOUT_MS, () => {
-      clientSocket.destroy()
-      upstream.destroy()
-    })
+  if (req.headers['transfer-encoding'] !== undefined) {
+    rejectUpgrade(clientSocket, 400, 'Bad Request')
+    return
+  }
+  const declaredLength = req.headers['content-length']
+  const bodyLength = declaredLength === undefined ? 0 : Number(declaredLength)
+  if (!Number.isSafeInteger(bodyLength) || bodyLength < 0) {
+    rejectUpgrade(clientSocket, 400, 'Bad Request')
+    return
+  }
+  if (bodyLength > MAX_BODY_BYTES) {
+    rejectUpgrade(clientSocket, 413, 'Payload Too Large')
+    return
   }
 
-  resetIdleTimeout(clientSocket)
-  clientSocket.on('data', () => resetIdleTimeout(clientSocket))
-  upstream.on('data', () => resetIdleTimeout(clientSocket))
+  const upstreamReq = http.request({
+    hostname: '127.0.0.1',
+    port,
+    path: req.url,
+    method: req.method,
+    headers: buildForwardHeaders(req),
+    agent: false,
+    timeout: PROXY_REQUEST_TIMEOUT_MS
+  })
 
-  upstream.on('error', () => clientSocket.destroy())
-  clientSocket.on('error', () => upstream.destroy())
+  let remainingBody = bodyLength
+  const feedBody = (chunk: Buffer) => {
+    if (remainingBody <= 0) return
+    const part = chunk.subarray(0, remainingBody)
+    remainingBody -= part.length
+    upstreamReq.write(part)
+    if (remainingBody === 0) upstreamReq.end()
+  }
+
+  upstreamReq.on('timeout', () => {
+    upstreamReq.destroy()
+    rejectUpgrade(clientSocket, 504, 'Gateway Timeout')
+  })
+  upstreamReq.on('error', (err) => {
+    console.error(`[proxy] Upstream error: ${err.message}`)
+    rejectUpgrade(clientSocket, 502, 'Bad Gateway')
+  })
+  clientSocket.on('error', () => upstreamReq.destroy())
+  clientSocket.on('close', () => upstreamReq.destroy())
+
+  upstreamReq.on('upgrade', (upstreamRes, upstreamSocket, upstreamHead) => {
+    clientSocket.removeListener('data', feedBody)
+    upstreamSocket.setTimeout(0)
+
+    writeRawResponse(
+      clientSocket,
+      upstreamRes.statusCode ?? 101,
+      upstreamRes.statusMessage ?? 'Switching Protocols',
+      rawHeaderPairs(upstreamRes.rawHeaders)
+    )
+    if (upstreamHead.length > 0) clientSocket.write(upstreamHead)
+    if (bodyLength === 0 && head.length > 0) upstreamSocket.write(head)
+
+    const closeBoth = () => {
+      clientSocket.destroy()
+      upstreamSocket.destroy()
+    }
+    const resetIdleTimeout = () => clientSocket.setTimeout(PROXY_WS_IDLE_TIMEOUT_MS, closeBoth)
+    resetIdleTimeout()
+    clientSocket.on('data', resetIdleTimeout)
+    upstreamSocket.on('data', resetIdleTimeout)
+
+    upstreamSocket.on('error', closeBoth)
+    upstreamSocket.on('close', () => clientSocket.destroy())
+    clientSocket.on('error', closeBoth)
+    clientSocket.on('close', () => upstreamSocket.destroy())
+
+    upstreamSocket.pipe(clientSocket)
+    clientSocket.pipe(upstreamSocket)
+  })
+
+  upstreamReq.on('response', (upstreamRes) => {
+    clientSocket.removeListener('data', feedBody)
+    const headers = rawHeaderPairs(upstreamRes.rawHeaders).filter(
+      ([key]) => !RESPONSE_HEADERS_REPLACED_ON_CLOSE.has(key.toLowerCase()) && !(key.toLowerCase() in SECURITY_HEADERS)
+    )
+    for (const [key, value] of Object.entries(SECURITY_HEADERS)) headers.push([key, value])
+    headers.push(['Connection', 'close'])
+    writeRawResponse(clientSocket, upstreamRes.statusCode ?? 502, upstreamRes.statusMessage ?? '', headers)
+    upstreamRes.on('error', () => clientSocket.destroy())
+    upstreamRes.pipe(clientSocket)
+  })
+
+  if (bodyLength === 0) {
+    upstreamReq.end()
+  } else {
+    if (head.length > 0) feedBody(head)
+    clientSocket.on('data', feedBody)
+  }
+}
+
+function guardedUpgrade(targetPort?: () => number) {
+  return (req: http.IncomingMessage, socket: net.Socket, head: Buffer) => {
+    try {
+      proxyUpgrade(req, socket, head, targetPort?.())
+    } catch (err) {
+      console.error(`[proxy] Upgrade failed: ${getErrorMessage(err)}`)
+      socket.destroy()
+    }
+  }
 }
 
 const portListeners = new Map<number, { server: http.Server; targetPort: number }>()
@@ -236,10 +372,15 @@ function updatePortRoute(hostPort: number, targetPort: number) {
   }
 
   const entry = { server: null as unknown as http.Server, targetPort }
-  const server = http.createServer((req, res) => {
-    forwardTo(req, res, entry.targetPort)
-  })
-  server.on('upgrade', proxyUpgrade)
+  const server = http.createServer(
+    guarded((req, res) => {
+      forwardTo(req, res, entry.targetPort)
+    })
+  )
+  server.on(
+    'upgrade',
+    guardedUpgrade(() => entry.targetPort)
+  )
   applyServerLimits(server)
   trackConnectionsPerIp(server)
   entry.server = server
@@ -281,32 +422,37 @@ function applyServerLimits(server: http.Server) {
 export function startTLSProxy() {
   const server = tls.createServer({
     minVersion: 'TLSv1.2',
-    SNICallback: (domain, callback) => {
-      if (!hasProxyRoute(domain)) {
-        callback(new Error(`Unknown domain: ${domain}`))
-        return
+    SNICallback: (servername, callback) => {
+      try {
+        const domain = servername.toLowerCase()
+        if (!isValidHostname(domain) || !hasProxyRoute(domain)) {
+          callback(new Error('Unknown domain'))
+          return
+        }
+
+        const cached = getCachedCert(domain)
+        if (cached) return callback(null, cached)
+
+        const fromDisk = loadCachedCert(domain)
+        if (fromDisk) return callback(null, fromDisk)
+
+        if (!isTLSEnabled()) {
+          callback(new Error(`No EMAIL set, cannot obtain cert for ${domain}`))
+          return
+        }
+        const issue = isOnDemandHost(domain) ? obtainOnDemandCert : obtainCert
+        issue(domain)
+          .then((ctx) => callback(null, ctx))
+          .catch((err) => callback(err))
+      } catch (err) {
+        callback(err instanceof Error ? err : new Error(String(err)))
       }
-
-      const cached = getCachedCert(domain)
-      if (cached) return callback(null, cached)
-
-      const fromDisk = loadCachedCert(domain)
-      if (fromDisk) return callback(null, fromDisk)
-
-      if (!isTLSEnabled()) {
-        callback(new Error(`No EMAIL set, cannot obtain cert for ${domain}`))
-        return
-      }
-      const issue = isOnDemandHost(domain) ? obtainOnDemandCert : obtainCert
-      issue(domain)
-        .then((ctx) => callback(null, ctx))
-        .catch((err) => callback(err))
     }
   })
 
   // Non-listening HTTP server to parse decrypted TLS sockets as HTTP requests
-  const httpHandler = http.createServer((req, res) => proxyRequest(req, res))
-  httpHandler.on('upgrade', proxyUpgrade)
+  const httpHandler = http.createServer(guarded(proxyRequest))
+  httpHandler.on('upgrade', guardedUpgrade())
   applyServerLimits(httpHandler)
 
   server.on('secureConnection', (socket) => {
@@ -319,22 +465,24 @@ export function startTLSProxy() {
 }
 
 export function startHTTPProxy() {
-  const server = http.createServer((req, res) => {
-    const url = req.url ?? '/'
+  const server = http.createServer(
+    guarded((req, res) => {
+      const url = req.url ?? '/'
 
-    if (handleAcmeChallenge(url, res)) return
+      if (handleAcmeChallenge(url, res)) return
 
-    if (isTLSEnabled()) {
-      const host = req.headers.host ?? ''
-      res.writeHead(301, { Location: `https://${host}${url}` })
-      res.end()
-      return
-    }
+      if (isTLSEnabled()) {
+        const host = req.headers.host ?? ''
+        res.writeHead(301, { Location: `https://${host}${url}` })
+        res.end()
+        return
+      }
 
-    proxyRequest(req, res)
-  })
+      proxyRequest(req, res)
+    })
+  )
 
-  server.on('upgrade', proxyUpgrade)
+  server.on('upgrade', guardedUpgrade())
   applyServerLimits(server)
   trackConnectionsPerIp(server)
   server.listen(80, () => console.log('[proxy] HTTP listening on :80'))
@@ -342,8 +490,8 @@ export function startHTTPProxy() {
 }
 
 export function startDevProxy() {
-  const server = http.createServer((req, res) => proxyRequest(req, res))
-  server.on('upgrade', proxyUpgrade)
+  const server = http.createServer(guarded(proxyRequest))
+  server.on('upgrade', guardedUpgrade())
   applyServerLimits(server)
   trackConnectionsPerIp(server)
 

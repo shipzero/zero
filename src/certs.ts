@@ -6,8 +6,9 @@ import * as acme from 'acme-client'
 import { isWildcardDomain, matchesWildcard } from './domains.ts'
 import { CERT_RENEW_BEFORE_DAYS, CERTS_DIR, EMAIL, IS_DEV, ON_DEMAND_TLS_ASK, ON_DEMAND_TLS_PER_HOUR } from './env.ts'
 import { getErrorMessage } from './errors.ts'
-import { ensureDir, writeFileAtomic } from './fs.ts'
+import { ensurePrivateDir, restrictExistingFiles, writeFileAtomic, writePrivateFile } from './fs.ts'
 import { isTLSEnabled } from './url.ts'
+import { isValidHostname } from './validate.ts'
 
 const certCache = new Map<string, tls.SecureContext>()
 const certInFlight = new Map<string, Promise<tls.SecureContext>>()
@@ -15,18 +16,24 @@ const challengeTokens = new Map<string, string>()
 
 const ACCOUNT_KEY_FILE = 'account.pem'
 
+export function secureCertsDir(): void {
+  ensurePrivateDir(CERTS_DIR)
+  restrictExistingFiles(CERTS_DIR, (file) => file.endsWith('.key') || file.endsWith('.pem'))
+}
+
 async function getOrCreateAccountKey(): Promise<Buffer> {
-  ensureDir(CERTS_DIR)
+  ensurePrivateDir(CERTS_DIR)
   const keyPath = path.join(CERTS_DIR, ACCOUNT_KEY_FILE)
   if (fs.existsSync(keyPath)) {
     return fs.readFileSync(keyPath)
   }
   const key = await acme.crypto.createPrivateEcdsaKey()
-  fs.writeFileSync(keyPath, key, { mode: 0o600 })
+  writePrivateFile(keyPath, key)
   return key
 }
 
 export function certPath(domain: string) {
+  if (!isValidHostname(domain)) throw new Error(`Invalid hostname "${domain}"`)
   return {
     cert: path.join(CERTS_DIR, `${domain}.crt`),
     key: path.join(CERTS_DIR, `${domain}.key`)
@@ -34,6 +41,7 @@ export function certPath(domain: string) {
 }
 
 export function loadCachedCert(domain: string): tls.SecureContext | null {
+  if (!isValidHostname(domain)) return null
   const { cert, key } = certPath(domain)
   if (fs.existsSync(cert) && fs.existsSync(key)) {
     const context = tls.createSecureContext({
@@ -51,6 +59,7 @@ export function getCachedCert(domain: string): tls.SecureContext | undefined {
 }
 
 function getCertExpiry(domain: string): Date | null {
+  if (!isValidHostname(domain)) return null
   const { cert } = certPath(domain)
   if (!fs.existsSync(cert)) return null
 
@@ -277,8 +286,9 @@ async function getOrCreateClient(): Promise<acme.Client> {
 }
 
 async function _doObtainCert(domain: string): Promise<tls.SecureContext> {
+  if (!isValidHostname(domain)) throw new Error(`Invalid hostname "${domain}"`)
   console.log(`[acme] obtaining cert for ${domain}`)
-  ensureDir(CERTS_DIR)
+  ensurePrivateDir(CERTS_DIR)
 
   const client = await getOrCreateClient()
   const [serverKey, serverCsr] = await acme.crypto.createCsr({ commonName: domain })

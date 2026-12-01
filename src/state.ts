@@ -2,7 +2,8 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import { isWildcardDomain, validateDomain } from './domains.ts'
 import { STATE_PATH } from './env.ts'
-import { ensureParentDir, writeFileAtomic } from './fs.ts'
+import { ensureParentDir, restrictPermissions, writeFileAtomic } from './fs.ts'
+import { assertValidAppName } from './validate.ts'
 
 const MAX_DEPLOYMENTS = 10
 
@@ -63,6 +64,7 @@ export function loadState(): void {
   ensureParentDir(STATE_PATH)
 
   if (fs.existsSync(STATE_PATH)) {
+    restrictPermissions(STATE_PATH)
     const raw = fs.readFileSync(STATE_PATH, 'utf8')
     _state = JSON.parse(raw) as State
     _state.registryAuths ??= {}
@@ -83,7 +85,8 @@ export function saveState(): void {
 }
 
 export function getApp(name: string): AppConfig | undefined {
-  return _state.apps[name]
+  // Own properties only, so "__proto__" or "constructor" never resolve to an app
+  return Object.hasOwn(_state.apps, name) ? _state.apps[name] : undefined
 }
 
 export function getApps(): AppConfig[] {
@@ -93,6 +96,7 @@ export function getApps(): AppConfig[] {
 export function addApp(
   config: Omit<AppConfig, 'webhookSecret' | 'deployments' | 'previews' | 'domains'> & { domains?: string[] }
 ): AppConfig {
+  assertValidAppName(config.name)
   const app: AppConfig = {
     ...config,
     domains: config.domains ?? [],
@@ -115,7 +119,7 @@ export function isComposeApp(app: AppConfig): boolean {
 }
 
 export function resetWebhookSecret(appName: string): string {
-  const app = _state.apps[appName]
+  const app = getApp(appName)
   if (!app) throw new Error(`App "${appName}" not found`)
   app.webhookSecret = crypto.randomBytes(24).toString('hex')
   saveState()
@@ -123,7 +127,7 @@ export function resetWebhookSecret(appName: string): string {
 }
 
 export function updateHostPort(appName: string, port: number, isAuto = false): void {
-  const app = _state.apps[appName]
+  const app = getApp(appName)
   if (!app) throw new Error(`App "${appName}" not found`)
   app.hostPort = port
   app.isAutoHostPort = isAuto || undefined
@@ -131,7 +135,7 @@ export function updateHostPort(appName: string, port: number, isAuto = false): v
 }
 
 export function clearHostPort(appName: string): void {
-  const app = _state.apps[appName]
+  const app = getApp(appName)
   if (!app) throw new Error(`App "${appName}" not found`)
   delete app.hostPort
   delete app.isAutoHostPort
@@ -139,7 +143,7 @@ export function clearHostPort(appName: string): void {
 }
 
 export function updateInternalPort(appName: string, port: number): void {
-  const app = _state.apps[appName]
+  const app = getApp(appName)
   if (!app) throw new Error(`App "${appName}" not found`)
   app.internalPort = port
   saveState()
@@ -158,7 +162,7 @@ export interface AppConfigUpdate {
 
 /** Overwrites the provided config fields on an app and returns the names of the updated fields. */
 export function updateAppConfig(appName: string, updates: AppConfigUpdate): string[] {
-  const app = _state.apps[appName]
+  const app = getApp(appName)
   if (!app) throw new Error(`App "${appName}" not found`)
 
   const updatedFields: string[] = []
@@ -173,14 +177,14 @@ export function updateAppConfig(appName: string, updates: AppConfigUpdate): stri
 }
 
 export function updateEnv(appName: string, env: Record<string, string>): void {
-  const app = _state.apps[appName]
+  const app = getApp(appName)
   if (!app) throw new Error(`App "${appName}" not found`)
   app.env = { ...app.env, ...env }
   saveState()
 }
 
 export function removeEnv(appName: string, keys: string[]): void {
-  const app = _state.apps[appName]
+  const app = getApp(appName)
   if (!app) throw new Error(`App "${appName}" not found`)
   for (const key of keys) {
     delete app.env[key]
@@ -193,7 +197,7 @@ export function getCurrentDeployment(app: AppConfig): Deployment | undefined {
 }
 
 export function addDeployment(appName: string, deployment: Deployment): Deployment[] {
-  const app = _state.apps[appName]
+  const app = getApp(appName)
   if (!app) throw new Error(`App "${appName}" not found`)
 
   app.deployments.unshift(deployment)
@@ -227,7 +231,7 @@ export function getReferencedImageKeys(): Set<string> {
 }
 
 export function findRollbackTarget(appName: string): Deployment {
-  const app = _state.apps[appName]
+  const app = getApp(appName)
   if (!app) throw new Error(`App "${appName}" not found`)
 
   const current = app.deployments[0]
@@ -241,7 +245,7 @@ export function findRollbackTarget(appName: string): Deployment {
 }
 
 export function addDomain(appName: string, domain: string): void {
-  const app = _state.apps[appName]
+  const app = getApp(appName)
   if (!app) throw new Error(`App "${appName}" not found`)
 
   validateDomain(domain)
@@ -260,7 +264,7 @@ export function addDomain(appName: string, domain: string): void {
 }
 
 export function removeDomain(appName: string, domain: string): void {
-  const app = _state.apps[appName]
+  const app = getApp(appName)
   if (!app) throw new Error(`App "${appName}" not found`)
 
   const idx = app.domains.indexOf(domain)
@@ -283,25 +287,27 @@ export function buildPreviewDomain(parentDomain: string, label: string): string 
 }
 
 export function getPreview(appName: string, label: string): Preview | undefined {
-  return _state.apps[appName]?.previews[label]
+  const app = getApp(appName)
+  if (!app || !Object.hasOwn(app.previews, label)) return undefined
+  return app.previews[label]
 }
 
 export function setPreview(appName: string, label: string, preview: Preview): void {
-  const app = _state.apps[appName]
+  const app = getApp(appName)
   if (!app) throw new Error(`App "${appName}" not found`)
   app.previews[label] = preview
   saveState()
 }
 
 export function removePreview(appName: string, label: string): void {
-  const app = _state.apps[appName]
+  const app = getApp(appName)
   if (!app) throw new Error(`App "${appName}" not found`)
   delete app.previews[label]
   saveState()
 }
 
 export function getPreviewsForApp(appName: string): Preview[] {
-  const app = _state.apps[appName]
+  const app = getApp(appName)
   if (!app) return []
   return Object.values(app.previews)
 }
@@ -324,7 +330,7 @@ export function getRegistryAuths(): Record<string, RegistryAuth> {
 }
 
 export function getRegistryAuth(server: string): RegistryAuth | undefined {
-  return _state.registryAuths[server]
+  return Object.hasOwn(_state.registryAuths, server) ? _state.registryAuths[server] : undefined
 }
 
 export function setRegistryAuth(server: string, auth: RegistryAuth): void {
@@ -333,7 +339,7 @@ export function setRegistryAuth(server: string, auth: RegistryAuth): void {
 }
 
 export function removeRegistryAuth(server: string): boolean {
-  if (!_state.registryAuths[server]) return false
+  if (!Object.hasOwn(_state.registryAuths, server)) return false
   delete _state.registryAuths[server]
   saveState()
   return true

@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com), and this 
 
 ## [Unreleased]
 
+## [v2026.12.1]
+
+### Security
+
+- **Remote crash without authentication** — a request with a malformed percent-encoding in a webhook URL (`POST /webhooks/%`) threw inside the request handler and ended the zero process, taking the proxy and every app's routing down with it. Malformed URLs are answered with `400`, request and upgrade handlers no longer let an exception escape, and errors after startup are logged instead of ending the process
+- **Forwarding headers on upgrade requests** — a request with an `Upgrade` header was tunnelled to the app as raw bytes, with the client's own `X-Real-IP` / `X-Forwarded-For` / `X-Forwarded-Proto` left intact, and further requests on that connection reached the app without passing the proxy at all. Upgrade requests now carry the same proxy-set headers as every other request, and the tunnel only opens after the app answered `101 Switching Protocols`. WebSockets on `--host-port` apps are routed to their app instead of by `Host` header
+- **Secrets readable by local users** — `state.json` (env vars, registry passwords, webhook secrets), TLS private keys, compose `.env` files and the generated Docker `config.json` were written world-readable. They are now owner-only (`0600`, certificate directory `0700`); existing files are tightened on startup. The CLI's `.zero/config.json` is written `0600` as well
+- **Names are validated** — app names, preview labels, webhook tags and domains must be plain identifiers / hostnames. They are used as directory names (removed recursively on `zero remove`), certificate file names and container names, and previously accepted values such as `../..`. Names like `__proto__` or `constructor` no longer resolve to an app
+- **Webhook endpoint** — the signature header is checked before the body is read, bodies are limited to 1 MB (API bodies to 10 MB) instead of `MAX_BODY_SIZE`, and internal error messages are no longer returned to unauthenticated callers
+- **Rate limiting of failed logins** counted every caller as `127.0.0.1` because the API sits behind zero's own proxy, so anyone could exhaust the shared limit; it now counts per client address
+- **Auth fails closed** — a server started with `TOKEN` but without `JWT_SECRET` (only possible outside production mode) accepted tokens signed with an empty secret
+- **CLI: `zero login` no longer downgrades to HTTP** when the server has HTTPS configured but the HTTPS connection fails; it warns when a server is only reachable over plain HTTP
+- **CLI: SSH target is validated** — the `ssh` value stored in `.zero/config.json` is passed to `ssh` on every token refresh; a config file from an untrusted repository could inject ssh options (`-oProxyCommand=…`) and run commands locally
+- **CLI install / upgrade** no longer stage the binary at the fixed path `/tmp/zero`
+- **MCP** — `create_app` only accepts named volumes (no host paths), `get_app` no longer returns the webhook secret, and log output is marked as untrusted data
+- **Release workflow** — GitHub Actions are pinned to commit SHAs
+
 ## [v2026.10.15.1]
 
 Replaces v2026.10.15, which was published without a server image (its tag cannot be reused: releases are immutable).
@@ -97,7 +114,9 @@ Replaces v2026.10.15, which was published without a server image (its tag cannot
 - **Self-upgrade** — `zero upgrade --server` updates zero remotely
 - **CLI binaries** — prebuilt for Linux, macOS, and Windows
 
-[Unreleased]: https://github.com/shipzero/zero/compare/v2026.7.9...HEAD
+[Unreleased]: https://github.com/shipzero/zero/compare/v2026.12.1...HEAD
+[v2026.12.1]: https://github.com/shipzero/zero/compare/v2026.10.15.1...v2026.12.1
+[v2026.10.15.1]: https://github.com/shipzero/zero/compare/v2026.7.9...v2026.10.15.1
 [v2026.7.9]: https://github.com/shipzero/zero/compare/v2026.6.26...v2026.7.9
 [v2026.6.26]: https://github.com/shipzero/zero/compare/v2026.5.18...v2026.6.26
 [v2026.5.18]: https://github.com/shipzero/zero/compare/v2026.5.6...v2026.5.18

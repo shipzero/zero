@@ -2,10 +2,12 @@ import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { COMPOSE_BASE_DIR } from './env.ts'
-import { ensureDir } from './fs.ts'
+import { ensureDir, writePrivateFile } from './fs.ts'
 import { getRegistryAuths } from './state.ts'
+import { isValidAppName } from './validate.ts'
 
 export function composeDir(appName: string): string {
+  if (!isValidAppName(appName)) throw new Error(`Invalid compose project name "${appName}"`)
   return path.join(COMPOSE_BASE_DIR, appName)
 }
 
@@ -87,7 +89,7 @@ export function writeComposeFiles(
       Object.entries(env)
         .map(([key, value]) => `${key}=${value}`)
         .join('\n') + '\n'
-    fs.writeFileSync(path.join(projectDir, '.env'), envContent, 'utf8')
+    writePrivateFile(path.join(projectDir, '.env'), envContent)
   }
 
   const serviceNames = parseServiceNames(composeContent)
@@ -216,7 +218,7 @@ function writeDockerConfig(projectDir: string): string | undefined {
     config.auths[server] = { auth: Buffer.from(`${creds.username}:${creds.password}`).toString('base64') }
   }
 
-  fs.writeFileSync(path.join(configDir, 'config.json'), JSON.stringify(config), 'utf8')
+  writePrivateFile(path.join(configDir, 'config.json'), JSON.stringify(config))
   return configDir
 }
 

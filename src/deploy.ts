@@ -40,6 +40,7 @@ import {
   updateInternalPort
 } from './state.ts'
 import { buildAppUrl, buildDomainUrl } from './url.ts'
+import { assertValidPreviewLabel } from './validate.ts'
 
 const DEFAULT_PORT = 3000
 const MAX_LOG_LINES = 500
@@ -399,6 +400,7 @@ export async function deployPreview(
 ): Promise<Preview> {
   const app = getApp(appName)
   if (!app) throw new Error(`App "${appName}" not registered`)
+  assertValidPreviewLabel(label)
 
   return withLock(`${appName}--preview--${label}`, async () => {
     const imageWithTag = `${app.image}:${tag}`
@@ -450,6 +452,7 @@ export async function deployComposePreview(
 ): Promise<Preview> {
   const app = getApp(appName)
   if (!app) throw new Error(`App "${appName}" not registered`)
+  assertValidPreviewLabel(label)
 
   return withLock(`${appName}--preview--${label}`, async () => {
     const previewProjectName = `${appName}-preview-${label}`
