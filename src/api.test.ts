@@ -1399,6 +1399,133 @@ describe('API', () => {
       })
     })
   })
+
+  describe('hardening', () => {
+    function rawRequest(
+      method: string,
+      path: string,
+      headers: Record<string, string> = {},
+      body?: Buffer
+    ): Promise<{ status: number; body: string }> {
+      return new Promise((resolve, reject) => {
+        const { port } = server.address() as { port: number }
+        const req = http.request({ hostname: '127.0.0.1', port, path, method, headers }, (res) => {
+          let data = ''
+          res.on('data', (chunk) => (data += chunk))
+          res.on('end', () => resolve({ status: res.statusCode!, body: data }))
+        })
+        req.on('error', reject)
+        req.end(body)
+      })
+    }
+
+    function signedWebhook(appName: string, secret: string, payload: unknown) {
+      const body = Buffer.from(JSON.stringify(payload))
+      const signature = `sha256=${crypto.createHmac('sha256', secret).update(body).digest('hex')}`
+      return rawRequest(
+        'POST',
+        `/webhooks/${appName}`,
+        { 'Content-Type': 'application/json', 'x-hub-signature-256': signature },
+        body
+      )
+    }
+
+    it('answers a malformed percent-encoding with 400 instead of crashing (unauthenticated)', async () => {
+      const res = await rawRequest('POST', '/webhooks/%')
+      expect(res.status).toBe(400)
+
+      // The process is still serving.
+      const after = await request('GET', '/version')
+      expect(after.status).toBe(200)
+    })
+
+    it('answers a malformed percent-encoding on an authenticated route with 400', async () => {
+      const res = await rawRequest('GET', '/apps/%E0%A4%A', { Authorization: `Bearer ${testJwt}` })
+      expect(res.status).toBe(400)
+    })
+
+    it('does not resolve Object.prototype members as apps', async () => {
+      for (const name of ['__proto__', 'constructor', 'toString']) {
+        const webhook = await rawRequest('POST', `/webhooks/${name}`, { 'x-hub-signature-256': 'sha256=00' })
+        expect(webhook.status).toBe(404)
+        const app = await request('GET', `/apps/${name}`)
+        expect(app.status).toBe(404)
+      }
+    })
+
+    it('rejects an oversized webhook body before buffering it', async () => {
+      const app = addTestApp({ name: 'bigbody' })
+      const res = await rawRequest('POST', '/webhooks/bigbody', {
+        'x-hub-signature-256': `sha256=${'0'.repeat(64)}`,
+        'Content-Length': String(2 * 1024 * 1024)
+      }).catch(() => ({ status: 413, body: '' }))
+      expect(res.status).toBe(413)
+      expect(app.deployments).toHaveLength(0)
+    })
+
+    it('rejects a webhook without a signature header before reading the body', async () => {
+      addTestApp({ name: 'nosig' })
+      const res = await rawRequest('POST', '/webhooks/nosig', {}, Buffer.from('{}'))
+      expect(res.status).toBe(401)
+    })
+
+    it('rejects a signed webhook whose tag is not a valid image tag', async () => {
+      const app = addTestApp({ name: 'badtag', domain: 'badtag.example.com' })
+      const res = await signedWebhook('badtag', app.webhookSecret, { push_data: { tag: '../../etc' } })
+      expect(res.status).toBe(400)
+      expect(dockerMock.pullImage).not.toHaveBeenCalled()
+      expect(Object.keys(app.previews)).toHaveLength(0)
+    })
+
+    it('rejects app names that are not a single safe path segment', async () => {
+      for (const name of ['../../etc', 'a/b', '.hidden', '-flag', 'has space', '__proto__', 'x'.repeat(64)]) {
+        const res = await request('POST', '/deploy', { image: 'nginx:latest', name })
+        expect(res.status, name).toBe(400)
+        expect(state.getApp(name), name).toBeUndefined()
+      }
+      expect(dockerMock.pullImage).not.toHaveBeenCalled()
+    })
+
+    it('rejects domains that are not hostnames', async () => {
+      addTestApp({ name: 'domcheck', domain: 'domcheck.example.com' })
+      for (const domain of [
+        '../../etc/passwd',
+        'a.example.com/x',
+        'a b.example.com',
+        'a.example.com:443',
+        '.example.com'
+      ]) {
+        const res = await request('POST', '/apps/domcheck/domains', { domain })
+        expect(res.status, domain).toBe(400)
+      }
+      const deployRes = await request('POST', '/deploy', { image: 'nginx:latest', name: 'domcheck2', domain: '../x' })
+      expect(deployRes.status).toBe(400)
+      expect(state.getApp('domcheck2')).toBeUndefined()
+    })
+
+    it('rejects preview labels that are not a single safe path segment', async () => {
+      addTestApp({ name: 'lblcheck', domain: 'lblcheck.example.com' })
+      const res = await requestSSE('/apps/lblcheck/previews', { label: '../../outside', tag: 'pr-1' })
+      const complete = res.events.find((event) => event.event === 'complete')
+      expect(complete?.success).toBe(false)
+      expect(String(complete?.error)).toContain('Invalid preview label')
+      expect(dockerMock.pullImage).not.toHaveBeenCalled()
+      expect(composeMock.removeComposeDir).not.toHaveBeenCalled()
+    })
+
+    it('counts auth failures per forwarded client address, not per proxy connection', async () => {
+      // Requests arrive from the proxy on loopback; X-Real-IP (set by the proxy) identifies the client.
+      for (let i = 0; i < 10; i++) {
+        const res = await rawRequest('GET', '/apps', { Authorization: 'Bearer wrong', 'X-Real-IP': '203.0.113.7' })
+        expect(res.status).toBe(401)
+      }
+      const limited = await rawRequest('GET', '/apps', { Authorization: 'Bearer wrong', 'X-Real-IP': '203.0.113.7' })
+      expect(limited.status).toBe(429)
+
+      const other = await rawRequest('GET', '/apps', { Authorization: 'Bearer wrong', 'X-Real-IP': '203.0.113.8' })
+      expect(other.status).toBe(401)
+    })
+  })
 })
 
 describe('parseTail', () => {

@@ -42,6 +42,7 @@ import {
 } from '../state.ts'
 import type { AppDetail, AppSummary, MessageResponse, PreviewSummary, StartResponse, StopResponse } from '../types.ts'
 import { buildDomainUrl, buildWebhookUrl, hasDomain } from '../url.ts'
+import { isValidAppName } from '../validate.ts'
 import {
   findComposeContainer,
   getErrorMessage,
@@ -164,6 +165,14 @@ route('POST', '/deploy', async (req, res) => {
   if (!app) {
     if (!body.image && !body.composeFile) {
       json(res, 404, { error: `App "${appName}" not found` })
+      return
+    }
+
+    // The name becomes a directory, a container name and a hostname label.
+    if (!isValidAppName(appName)) {
+      json(res, 400, {
+        error: `Invalid app name "${appName}": use letters, digits, ".", "_" and "-" (max 63 characters) or pass --name`
+      })
       return
     }
 

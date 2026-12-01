@@ -1,7 +1,8 @@
 import crypto from 'node:crypto'
 import { deploy, deployComposePreview, deployPreview } from '../deploy.ts'
-import { PREVIEW_TTL_MS } from '../env.ts'
+import { PREVIEW_TTL_MS, WEBHOOK_MAX_BODY_BYTES } from '../env.ts'
 import { buildPreviewDomain, getApp, isComposeApp } from '../state.ts'
+import { isValidImageTag, isValidPreviewLabel } from '../validate.ts'
 import { json, parseJSON, previewExpiresAt, readBody, route } from './router.ts'
 
 function extractTag(payload: Record<string, unknown>): string | null {
@@ -24,13 +25,15 @@ route('POST', '/webhooks/:name', async (req, res, { name }) => {
     return
   }
 
-  const rawBody = await readBody(req)
-
-  const signature = req.headers['x-hub-signature-256'] as string | undefined
-  if (!signature) {
+  // Check for the header before buffering anything: this endpoint is reachable without authentication.
+  const signature = req.headers['x-hub-signature-256']
+  if (typeof signature !== 'string' || signature === '') {
+    res.setHeader('Connection', 'close')
     json(res, 401, { error: 'Missing signature' })
     return
   }
+
+  const rawBody = await readBody(req, WEBHOOK_MAX_BODY_BYTES)
 
   const expected = 'sha256=' + crypto.createHmac('sha256', app.webhookSecret).update(rawBody).digest('hex')
   const signatureBuffer = Buffer.from(signature)
@@ -52,6 +55,12 @@ route('POST', '/webhooks/:name', async (req, res, { name }) => {
     return
   }
 
+  // The tag ends up in an image reference and, for previews, in a hostname, a container name and a directory.
+  if (!isValidImageTag(tag)) {
+    json(res, 400, { error: 'Invalid tag' })
+    return
+  }
+
   const isCompose = isComposeApp(app)
   const isTrackedTag = app.trackTag === 'any' || tag === app.trackTag
   const hasImagePrefix = isCompose && !!app.imagePrefix
@@ -63,6 +72,10 @@ route('POST', '/webhooks/:name', async (req, res, { name }) => {
   }
 
   if (isPreviewCandidate) {
+    if (!isValidPreviewLabel(tag)) {
+      json(res, 200, { message: `Ignored: tag "${tag}" cannot be used as a preview label` })
+      return
+    }
     if (isCompose && !hasImagePrefix) {
       json(res, 200, { message: `Ignored: compose app without --image-prefix cannot create previews for tag "${tag}"` })
       return

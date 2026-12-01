@@ -3,6 +3,8 @@
  * wildcard certificates: `a.example.com` matches, `example.com` and `a.b.example.com` do not.
  */
 
+import { isValidHostname } from './validate.ts'
+
 const WILDCARD_PREFIX = '*.'
 // Labels zero uses for preview deployments (`preview-<label>.<primary>`). Wildcards never match them, so a
 // destroyed preview does not fall through to the production app and its leftover certificate is not renewed.
@@ -29,13 +31,27 @@ export function matchesWildcard(host: string, pattern: string): boolean {
 }
 
 /**
- * Rejects malformed wildcards. Only a leading `*.` followed by at least two labels is allowed
- * (`*.example.com`); `*` anywhere else and bare `*.com` are refused.
+ * Rejects anything that is not a hostname, and malformed wildcards. Only a leading `*.` followed by at least
+ * two labels is allowed (`*.example.com`); `*` anywhere else and bare `*.com` are refused. Domains are used as
+ * file names for certificates, so path separators and the like must never get through.
  */
 export function validateDomain(domain: string): void {
-  if (!domain.includes('*')) return
+  if (typeof domain !== 'string' || domain === '') {
+    throw new Error('Invalid domain: expected a hostname like app.example.com')
+  }
+  if (!domain.includes('*')) {
+    if (!isValidHostname(domain)) {
+      throw new Error(`Invalid domain "${domain}": expected a hostname like app.example.com`)
+    }
+    return
+  }
   const rest = domain.slice(WILDCARD_PREFIX.length)
-  if (!isWildcardDomain(domain) || rest.includes('*') || rest.split('.').filter(Boolean).length < 2) {
+  if (
+    !isWildcardDomain(domain) ||
+    rest.includes('*') ||
+    rest.split('.').filter(Boolean).length < 2 ||
+    !isValidHostname(rest)
+  ) {
     throw new Error(`Invalid wildcard domain "${domain}": use the form *.example.com`)
   }
 }

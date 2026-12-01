@@ -1,7 +1,7 @@
 import crypto from 'node:crypto'
 import http from 'node:http'
 import { docker, getContainerState } from '../docker.ts'
-import { API_PORT, JWT_SECRET, MAX_BODY_BYTES, TOKEN } from '../env.ts'
+import { API_MAX_BODY_BYTES, API_PORT, IS_DEV, JWT_SECRET, TOKEN } from '../env.ts'
 import { getErrorMessage } from '../errors.ts'
 import { verifyJwt } from '../jwt.ts'
 import type { AppConfig, Preview } from '../state.ts'
@@ -41,6 +41,16 @@ export function route(method: string, path: string, handler: Handler) {
   routes.push({ method, pattern, keys, handler })
 }
 
+/** Thrown for requests that are malformed in a way the client can fix; answered with the given status. */
+export class HttpError extends Error {
+  readonly status: number
+
+  constructor(status: number, message: string) {
+    super(message)
+    this.status = status
+  }
+}
+
 function matchRoute(method: string, url: string) {
   for (const candidate of routes) {
     if (candidate.method !== method) continue
@@ -48,7 +58,12 @@ function matchRoute(method: string, url: string) {
     if (match) {
       const params: Record<string, string> = {}
       candidate.keys.forEach((key, i) => {
-        params[key] = decodeURIComponent(match[i + 1])
+        try {
+          params[key] = decodeURIComponent(match[i + 1])
+        } catch {
+          // A lone "%" makes decodeURIComponent throw; this path is reachable without authentication.
+          throw new HttpError(400, 'Malformed URL')
+        }
       })
       return { handler: candidate.handler, params }
     }
@@ -87,15 +102,25 @@ export async function pipeSSE(res: http.ServerResponse, source: AsyncIterable<st
   }
 }
 
-export function readBody(req: http.IncomingMessage): Promise<Buffer> {
+/**
+ * Buffers a request body. API bodies are small JSON documents, so the limit is far below the proxy's
+ * MAX_BODY_SIZE: the body is held in memory, and webhooks are buffered before they are authenticated.
+ */
+export function readBody(req: http.IncomingMessage, maxBytes = API_MAX_BODY_BYTES): Promise<Buffer> {
   return new Promise((resolve, reject) => {
+    const declared = Number(req.headers['content-length'])
+    if (declared > maxBytes) {
+      reject(new HttpError(413, 'Request body too large'))
+      return
+    }
     const chunks: Buffer[] = []
     let size = 0
     req.on('data', (chunk: Buffer) => {
       size += chunk.length
-      if (size > MAX_BODY_BYTES) {
+      if (size > maxBytes) {
+        chunks.length = 0
         req.destroy()
-        reject(new Error('Request body too large'))
+        reject(new HttpError(413, 'Request body too large'))
         return
       }
       chunks.push(chunk)
@@ -190,15 +215,25 @@ export async function resolveContainerStatus(
   return state.running ? 'running' : 'stopped'
 }
 
+/** Only a dev server started without any secret is open; production refuses to start in that state. */
+function isUnprotectedDevMode(): boolean {
+  return IS_DEV && !TOKEN && !JWT_SECRET
+}
+
 function authenticateStaticToken(req: http.IncomingMessage): boolean {
-  const header = req.headers['authorization'] ?? ''
-  const expected = `Bearer ${TOKEN}`
+  if (isUnprotectedDevMode()) return true
+  // An empty TOKEN must never match "Bearer ", and without a JWT secret no token may be minted.
+  if (!TOKEN || !JWT_SECRET) return false
+  const header = Buffer.from(req.headers['authorization'] ?? '')
+  const expected = Buffer.from(`Bearer ${TOKEN}`)
   if (header.length !== expected.length) return false
-  return crypto.timingSafeEqual(Buffer.from(header), Buffer.from(expected))
+  return crypto.timingSafeEqual(header, expected)
 }
 
 function authenticate(req: http.IncomingMessage): boolean {
-  if (!TOKEN && !JWT_SECRET) return true
+  if (isUnprotectedDevMode()) return true
+  // Fail closed: a JWT "signed" with an empty secret can be forged by anyone.
+  if (!JWT_SECRET) return false
   const header = req.headers['authorization'] ?? ''
   if (!header.startsWith(BEARER_PREFIX)) return false
   const token = header.slice(BEARER_PREFIX.length)
@@ -238,10 +273,56 @@ function recordAuthFailure(ip: string) {
 
 export { getErrorMessage } from '../errors.ts'
 
+const LOOPBACK_ADDRESSES = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1'])
+
+/**
+ * The API only listens on loopback and is reached through zero's own proxy, which overwrites X-Real-IP with
+ * the peer address. Without this every caller would share the "127.0.0.1" rate-limit bucket, and anyone could
+ * exhaust it for everybody else.
+ */
+function clientAddress(req: http.IncomingMessage): string {
+  const remote = req.socket.remoteAddress ?? ''
+  const realIp = req.headers['x-real-ip']
+  if (LOOPBACK_ADDRESSES.has(remote) && typeof realIp === 'string' && realIp !== '') return realIp
+  return remote
+}
+
+/** Answers with an error unless the response has already started (SSE), in which case the stream is closed. */
+function sendError(res: http.ServerResponse, status: number, message: string): void {
+  if (res.destroyed) return
+  if (res.headersSent) {
+    res.end()
+    return
+  }
+  // The rest of a refused body is never read, so the connection cannot be reused for another request.
+  if (status === 413) res.setHeader('Connection', 'close')
+  json(res, status, { error: message })
+}
+
+function respondToFailure(res: http.ServerResponse, err: unknown, isPublicRoute: boolean): void {
+  if (err instanceof HttpError) {
+    sendError(res, err.status, err.message)
+    return
+  }
+  console.error('[api]', err)
+  // Unauthenticated callers get no internals.
+  sendError(res, 500, isPublicRoute ? 'Internal error' : getErrorMessage(err))
+}
+
 function handleRequest(req: http.IncomingMessage, res: http.ServerResponse) {
+  const isWebhookRequest = (req.url ?? '').startsWith('/webhooks/')
+  try {
+    dispatch(req, res)
+  } catch (err) {
+    // A synchronous throw here would otherwise take the whole process (and every proxied app) down.
+    respondToFailure(res, err, isWebhookRequest)
+  }
+}
+
+function dispatch(req: http.IncomingMessage, res: http.ServerResponse) {
   const url = (req.url ?? '/').split('?')[0]
   const method = req.method ?? 'GET'
-  const clientIp = req.socket.remoteAddress ?? ''
+  const clientIp = clientAddress(req)
 
   const isWebhook = url.startsWith('/webhooks/')
   const isAuthToken = url === '/auth/token' && method === 'POST'
@@ -268,8 +349,11 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse) {
   // The executor runs the handler right away and turns a synchronous throw
   // into a rejection, so sync and async handlers fail the same way.
   new Promise<void>((resolve) => resolve(match.handler(req, res, match.params))).catch((err) => {
-    console.error('[api]', err)
-    json(res, 500, { error: getErrorMessage(err) })
+    try {
+      respondToFailure(res, err, isWebhook)
+    } catch (responseErr) {
+      console.error('[api] Failed to send error response:', responseErr)
+    }
   })
 }
 

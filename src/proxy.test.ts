@@ -175,3 +175,92 @@ describe('wildcard routes', () => {
     removeProxyRoute('*.app.local')
   })
 })
+
+describe('upgrade requests', () => {
+  /** Sends raw bytes to the proxy and collects everything it answers within `waitMs`. */
+  function rawExchange(port: number, payloads: Array<[delayMs: number, data: string]>, waitMs = 400): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const socket = net.connect(port, '127.0.0.1')
+      let received = ''
+      socket.on('data', (chunk) => (received += chunk.toString('latin1')))
+      socket.on('error', reject)
+      socket.on('connect', () => {
+        for (const [delayMs, data] of payloads) setTimeout(() => socket.writable && socket.write(data), delayMs)
+        setTimeout(() => {
+          socket.destroy()
+          resolve(received)
+        }, waitMs)
+      })
+    })
+  }
+
+  async function listen(server: http.Server): Promise<number> {
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    return (server.address() as net.AddressInfo).port
+  }
+
+  const UPGRADE_REQUEST =
+    'GET /socket HTTP/1.1\r\nHost: ws.test\r\nConnection: Upgrade\r\nUpgrade: echo\r\n' +
+    'X-Real-IP: 6.6.6.6\r\nX-Forwarded-Proto: https\r\n\r\n'
+
+  it('tunnels bytes both ways once the upstream switches protocols', async () => {
+    const seenHeaders: http.IncomingHttpHeaders[] = []
+    const backend = http.createServer()
+    backend.on('upgrade', (req, socket) => {
+      seenHeaders.push(req.headers)
+      socket.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n')
+      socket.on('data', (chunk) => socket.write(`echo:${chunk}`))
+    })
+    const backendPort = await listen(backend)
+    updateProxyRoute('ws.test', backendPort)
+    const proxy = startDevProxy()
+    await new Promise<void>((resolve) => proxy.once('listening', resolve))
+    const proxyPort = (proxy.address() as net.AddressInfo).port
+
+    const received = await rawExchange(proxyPort, [
+      [0, UPGRADE_REQUEST],
+      [150, 'ping']
+    ])
+
+    expect(received).toMatch(/^HTTP\/1\.1 101 Switching Protocols\r\n/)
+    expect(received).toContain('echo:ping')
+    // Forwarding headers are set by the proxy, not taken from the client.
+    expect(seenHeaders[0]?.['x-real-ip']).not.toBe('6.6.6.6')
+    expect(seenHeaders[0]?.['x-real-ip']).toMatch(/127\.0\.0\.1$/)
+    expect(seenHeaders[0]?.['x-forwarded-proto']).toBe('http')
+
+    proxy.close()
+    backend.close()
+    backend.closeAllConnections()
+    removeProxyRoute('ws.test')
+  })
+
+  it('relays one response and closes when the upstream does not upgrade', async () => {
+    const seenUrls: string[] = []
+    const backend = http.createServer((req, res) => {
+      seenUrls.push(req.url ?? '')
+      res.end('plain')
+    })
+    const backendPort = await listen(backend)
+    updateProxyRoute('ws.test', backendPort)
+    const proxy = startDevProxy()
+    await new Promise<void>((resolve) => proxy.once('listening', resolve))
+    const proxyPort = (proxy.address() as net.AddressInfo).port
+
+    const received = await rawExchange(proxyPort, [
+      [0, UPGRADE_REQUEST],
+      // A second request on the same connection must not reach the upstream around the proxy.
+      [150, 'GET /smuggled HTTP/1.1\r\nHost: ws.test\r\nX-Real-IP: 7.7.7.7\r\n\r\n']
+    ])
+
+    expect(received).toMatch(/^HTTP\/1\.1 200 OK\r\n/)
+    expect(received).toContain('plain')
+    expect(received.toLowerCase()).toContain('connection: close')
+    expect(seenUrls).toEqual(['/socket'])
+
+    proxy.close()
+    backend.close()
+    backend.closeAllConnections()
+    removeProxyRoute('ws.test')
+  })
+})

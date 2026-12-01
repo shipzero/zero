@@ -53,3 +53,8 @@ function safeParseSize(value: string, fallback: string): number {
 }
 
 export const MAX_BODY_BYTES = safeParseSize(process.env.MAX_BODY_SIZE ?? '100m', '100m')
+
+// Bodies the API buffers in memory (deploy payloads with a compose file, env updates, webhooks). Independent of
+// MAX_BODY_SIZE, which limits what the proxy streams through to apps.
+export const API_MAX_BODY_BYTES = 10 * 1024 * 1024
+export const WEBHOOK_MAX_BODY_BYTES = 1024 * 1024

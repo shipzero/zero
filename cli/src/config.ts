@@ -25,6 +25,12 @@ export function loadConfig(): Config {
 
 export function saveConfig(config: Config): void {
   const filePath = configPath()
-  fs.mkdirSync(path.dirname(filePath), { recursive: true })
-  fs.writeFileSync(filePath, JSON.stringify(config, null, 2) + '\n')
+  // The file holds an API token that grants full control of the server: keep it owner-only.
+  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 })
+  fs.writeFileSync(filePath, JSON.stringify(config, null, 2) + '\n', { mode: 0o600 })
+  try {
+    fs.chmodSync(filePath, 0o600)
+  } catch {
+    /* not supported on this filesystem */
+  }
 }

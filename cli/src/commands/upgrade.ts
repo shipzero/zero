@@ -1,4 +1,7 @@
-import { execSync } from 'node:child_process'
+import { execFileSync, execSync } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { createClient, type MessageResponse, unwrap } from '../client.ts'
 import { logError, logInfo, logSuccess, spinner } from '../ui.ts'
 import { VERSION } from '../version.ts'
@@ -45,6 +48,11 @@ function upgradeCli(isForce: boolean, isCanary: boolean): void {
   const platform = process.platform === 'darwin' ? 'zero-macos' : 'zero-linux'
 
   const { tag } = fetchLatestRelease(isCanary)
+  // The tag comes from a network response and is used in a URL.
+  if (!/^[A-Za-z0-9._+-]+$/.test(tag)) {
+    logError(`Unexpected release tag "${tag}"`)
+    process.exit(1)
+  }
 
   if (tag === baseVersion(VERSION) && !isForce && !isCanary) {
     logInfo(`CLI already up to date (${VERSION})`)
@@ -58,12 +66,21 @@ function upgradeCli(isForce: boolean, isCanary: boolean): void {
   )
 
   const downloadUrl = `https://github.com/${REPO}/releases/download/${tag}/${platform}`
-  const installDir = `${process.env.HOME}/.zero/bin`
+  const installDir = path.join(os.homedir(), '.zero', 'bin')
+  const target = path.join(installDir, 'zero')
+  fs.mkdirSync(installDir, { recursive: true })
 
-  execSync(
-    `mkdir -p "${installDir}" && curl -fsSL "${downloadUrl}" -o /tmp/zero && chmod +x /tmp/zero && mv /tmp/zero "${installDir}/zero"`,
-    { stdio: 'inherit' }
-  )
+  // Download next to the target instead of a fixed name in the shared /tmp, where another local user could
+  // swap the file before it is installed. No shell is involved, so nothing is interpolated into a command.
+  const stagingDir = fs.mkdtempSync(path.join(installDir, '.upgrade-'))
+  const staged = path.join(stagingDir, 'zero')
+  try {
+    execFileSync('curl', ['-fsSL', '--proto', '=https', '--tlsv1.2', downloadUrl, '-o', staged], { stdio: 'inherit' })
+    fs.chmodSync(staged, 0o755)
+    fs.renameSync(staged, target)
+  } finally {
+    fs.rmSync(stagingDir, { recursive: true, force: true })
+  }
 
   logSuccess(`CLI upgraded to ${tag}`)
 }

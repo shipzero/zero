@@ -24,11 +24,16 @@ fi
 log "Installing zero ${LATEST} (${BINARY})..."
 
 DOWNLOAD_URL="https://github.com/${REPO}/releases/download/${LATEST}/${BINARY}"
-curl -fsSL "$DOWNLOAD_URL" -o /tmp/zero || err "Download failed. Does the release exist?"
-chmod +x /tmp/zero
 
+# Download into a private directory next to the target, not to a fixed name in the shared /tmp where another
+# local user could swap the file before it is installed.
 mkdir -p "$INSTALL_DIR"
-mv /tmp/zero "$INSTALL_DIR/zero"
+STAGING_DIR=$(mktemp -d "${INSTALL_DIR}/.install-XXXXXX")
+trap 'rm -rf "$STAGING_DIR"' EXIT
+
+curl -fsSL --proto '=https' --tlsv1.2 "$DOWNLOAD_URL" -o "$STAGING_DIR/zero" || err "Download failed. Does the release exist?"
+chmod +x "$STAGING_DIR/zero"
+mv "$STAGING_DIR/zero" "$INSTALL_DIR/zero"
 
 log "Installed zero ${LATEST} to ${INSTALL_DIR}/zero"
 
