@@ -101,7 +101,6 @@ export function unrouteApp(app: { domains: string[]; hostPort?: number }) {
   }
 }
 
-/** Request headers for the upstream: hop-by-hop headers dropped, forwarding headers set by the proxy itself. */
 function buildForwardHeaders(req: http.IncomingMessage): Record<string, string | string[] | undefined> {
   const clientIp = req.socket.remoteAddress ?? ''
   const forwardedFor = req.headers['x-forwarded-for']
@@ -111,14 +110,12 @@ function buildForwardHeaders(req: http.IncomingMessage): Record<string, string |
   for (const [key, value] of Object.entries(req.headers)) {
     if (!HOP_BY_HOP_HEADERS.has(key)) headers[key] = value
   }
-  // Apps rely on these (IP allowlists, rate limits, secure cookies), so a client must never be able to set them.
   headers['x-forwarded-for'] = forwardedFor ? `${forwardedFor}, ${clientIp}` : clientIp
   headers['x-real-ip'] = clientIp
   headers['x-forwarded-proto'] = isEncrypted ? 'https' : 'http'
   return headers
 }
 
-/** Runs a request listener so that a synchronous throw answers with 500 instead of crashing the process. */
 function guarded(
   handler: (req: http.IncomingMessage, res: http.ServerResponse) => void
 ): (req: http.IncomingMessage, res: http.ServerResponse) => void {
@@ -244,13 +241,7 @@ function rawHeaderPairs(rawHeaders: string[]): Array<[string, string]> {
   return pairs
 }
 
-/**
- * Proxies a request carrying an `Upgrade` header (WebSockets). The request goes through a real HTTP client, so
- * the upstream sees the same proxy-controlled forwarding headers as any other request, and the raw byte tunnel
- * only opens once the upstream answered `101 Switching Protocols`. If it answers anything else, that single
- * response is relayed and the connection closed: a client can never keep a raw connection to the upstream and
- * send further requests around the proxy.
- */
+/** Proxies an upgrade request (WebSockets). The raw tunnel only opens once the upstream answers 101. */
 function proxyUpgrade(req: http.IncomingMessage, clientSocket: net.Socket, head: Buffer, targetPort?: number) {
   const host = (req.headers.host ?? '').split(':')[0]
   const port = targetPort ?? resolveRoute(host)
@@ -288,7 +279,6 @@ function proxyUpgrade(req: http.IncomingMessage, clientSocket: net.Socket, head:
     timeout: PROXY_REQUEST_TIMEOUT_MS
   })
 
-  // A request body (rare: an upgrade offered on a POST) is forwarded up to its declared length and no further.
   let remainingBody = bodyLength
   const feedBody = (chunk: Buffer) => {
     if (remainingBody <= 0) return
@@ -341,7 +331,6 @@ function proxyUpgrade(req: http.IncomingMessage, clientSocket: net.Socket, head:
   })
 
   upstreamReq.on('response', (upstreamRes) => {
-    // The upstream did not switch protocols: relay this one response and close.
     clientSocket.removeListener('data', feedBody)
     const headers = rawHeaderPairs(upstreamRes.rawHeaders).filter(
       ([key]) => !RESPONSE_HEADERS_REPLACED_ON_CLOSE.has(key.toLowerCase()) && !(key.toLowerCase() in SECURITY_HEADERS)
@@ -361,7 +350,6 @@ function proxyUpgrade(req: http.IncomingMessage, clientSocket: net.Socket, head:
   }
 }
 
-/** Upgrade listener that destroys the socket instead of crashing the process when proxying throws. */
 function guardedUpgrade(targetPort?: () => number) {
   return (req: http.IncomingMessage, socket: net.Socket, head: Buffer) => {
     try {
@@ -389,7 +377,6 @@ function updatePortRoute(hostPort: number, targetPort: number) {
       forwardTo(req, res, entry.targetPort)
     })
   )
-  // A host-port listener always goes to its own app, whatever the Host header says.
   server.on(
     'upgrade',
     guardedUpgrade(() => entry.targetPort)
@@ -437,7 +424,6 @@ export function startTLSProxy() {
     minVersion: 'TLSv1.2',
     SNICallback: (servername, callback) => {
       try {
-        // The server name is attacker-controlled and ends up as a file name and in an ACME order.
         const domain = servername.toLowerCase()
         if (!isValidHostname(domain) || !hasProxyRoute(domain)) {
           callback(new Error('Unknown domain'))

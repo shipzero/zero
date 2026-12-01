@@ -67,8 +67,6 @@ const confirmField = z
     'Required acknowledgment. Set to true only after the user has explicitly approved this state-changing action.'
   )
 
-// Named volumes only. A host path ("/:/host", "/var/run/docker.sock:…") would hand the container the whole
-// server; that must not be reachable from a model that also reads untrusted text such as app logs.
 const NAMED_VOLUME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_.-]*:\/[^:]*(:(ro|rw))?$/
 
 const UNTRUSTED_LOG_NOTICE =
@@ -114,7 +112,6 @@ function registerTools(server: McpServer, client: Client): void {
     async ({ name }) =>
       run(
         async () => unwrap(await client.get<AppDetail>(`/apps/${encodeURIComponent(name)}`)),
-        // The webhook secret lets anyone trigger deploys; it has no business in a model's context.
         ({ webhookSecret: _webhookSecret, ...app }) => app
       )
   )

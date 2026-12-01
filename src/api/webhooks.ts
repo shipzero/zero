@@ -25,7 +25,6 @@ route('POST', '/webhooks/:name', async (req, res, { name }) => {
     return
   }
 
-  // Check for the header before buffering anything: this endpoint is reachable without authentication.
   const signature = req.headers['x-hub-signature-256']
   if (typeof signature !== 'string' || signature === '') {
     res.setHeader('Connection', 'close')
@@ -55,7 +54,6 @@ route('POST', '/webhooks/:name', async (req, res, { name }) => {
     return
   }
 
-  // The tag ends up in an image reference and, for previews, in a hostname, a container name and a directory.
   if (!isValidImageTag(tag)) {
     json(res, 400, { error: 'Invalid tag' })
     return

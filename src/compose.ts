@@ -7,7 +7,6 @@ import { getRegistryAuths } from './state.ts'
 import { isValidAppName } from './validate.ts'
 
 export function composeDir(appName: string): string {
-  // Project directories are written to and removed recursively, so the name must stay a single path segment.
   if (!isValidAppName(appName)) throw new Error(`Invalid compose project name "${appName}"`)
   return path.join(COMPOSE_BASE_DIR, appName)
 }

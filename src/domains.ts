@@ -31,9 +31,8 @@ export function matchesWildcard(host: string, pattern: string): boolean {
 }
 
 /**
- * Rejects anything that is not a hostname, and malformed wildcards. Only a leading `*.` followed by at least
- * two labels is allowed (`*.example.com`); `*` anywhere else and bare `*.com` are refused. Domains are used as
- * file names for certificates, so path separators and the like must never get through.
+ * Rejects non-hostnames and malformed wildcards. Only a leading `*.` followed by at least two labels is allowed
+ * (`*.example.com`); `*` anywhere else and bare `*.com` are refused.
  */
 export function validateDomain(domain: string): void {
   if (typeof domain !== 'string' || domain === '') {

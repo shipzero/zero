@@ -64,7 +64,6 @@ export function loadState(): void {
   ensureParentDir(STATE_PATH)
 
   if (fs.existsSync(STATE_PATH)) {
-    // The state holds env vars, registry passwords and webhook secrets; older versions wrote it world-readable.
     restrictPermissions(STATE_PATH)
     const raw = fs.readFileSync(STATE_PATH, 'utf8')
     _state = JSON.parse(raw) as State
@@ -86,7 +85,7 @@ export function saveState(): void {
 }
 
 export function getApp(name: string): AppConfig | undefined {
-  // Own properties only: names like "__proto__" or "constructor" must not resolve to Object.prototype members.
+  // Own properties only, so "__proto__" or "constructor" never resolve to an app
   return Object.hasOwn(_state.apps, name) ? _state.apps[name] : undefined
 }
 

@@ -48,7 +48,6 @@ function upgradeCli(isForce: boolean, isCanary: boolean): void {
   const platform = process.platform === 'darwin' ? 'zero-macos' : 'zero-linux'
 
   const { tag } = fetchLatestRelease(isCanary)
-  // The tag comes from a network response and is used in a URL.
   if (!/^[A-Za-z0-9._+-]+$/.test(tag)) {
     logError(`Unexpected release tag "${tag}"`)
     process.exit(1)
@@ -70,8 +69,6 @@ function upgradeCli(isForce: boolean, isCanary: boolean): void {
   const target = path.join(installDir, 'zero')
   fs.mkdirSync(installDir, { recursive: true })
 
-  // Download next to the target instead of a fixed name in the shared /tmp, where another local user could
-  // swap the file before it is installed. No shell is involved, so nothing is interpolated into a command.
   const stagingDir = fs.mkdtempSync(path.join(installDir, '.upgrade-'))
   const staged = path.join(stagingDir, 'zero')
   try {

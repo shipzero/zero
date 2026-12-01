@@ -42,12 +42,10 @@ console.log('│   zero   │')
 console.log('└──────────┘')
 console.log(`[zero] ${IS_DEV ? 'dev' : `${VERSION} (production)`}`)
 
-// zero is the single entry point for every app on this server: one stray error in a connection or a background
-// task must not take all of them down. Log it and keep serving.
+// Log and keep serving after startup: a crash here takes every proxied app down
 let isReady = false
 process.on('uncaughtException', (err) => {
   console.error('[zero] Uncaught exception:', err)
-  // Failing to start (e.g. a port that is already taken) stays fatal so the container restarts visibly.
   const isListenFailure = (err as NodeJS.ErrnoException).syscall === 'listen'
   if (!isReady || isListenFailure) process.exit(1)
 })

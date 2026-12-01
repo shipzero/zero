@@ -16,7 +16,6 @@ const challengeTokens = new Map<string, string>()
 
 const ACCOUNT_KEY_FILE = 'account.pem'
 
-/** Private keys written by older versions were world-readable; restrict the directory and every key in it. */
 export function secureCertsDir(): void {
   ensurePrivateDir(CERTS_DIR)
   restrictExistingFiles(CERTS_DIR, (file) => file.endsWith('.key') || file.endsWith('.pem'))
@@ -34,7 +33,6 @@ async function getOrCreateAccountKey(): Promise<Buffer> {
 }
 
 export function certPath(domain: string) {
-  // The domain is a file name here and can come straight from a TLS handshake (SNI).
   if (!isValidHostname(domain)) throw new Error(`Invalid hostname "${domain}"`)
   return {
     cert: path.join(CERTS_DIR, `${domain}.crt`),

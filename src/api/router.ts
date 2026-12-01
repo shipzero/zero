@@ -41,7 +41,6 @@ export function route(method: string, path: string, handler: Handler) {
   routes.push({ method, pattern, keys, handler })
 }
 
-/** Thrown for requests that are malformed in a way the client can fix; answered with the given status. */
 export class HttpError extends Error {
   readonly status: number
 
@@ -61,7 +60,6 @@ function matchRoute(method: string, url: string) {
         try {
           params[key] = decodeURIComponent(match[i + 1])
         } catch {
-          // A lone "%" makes decodeURIComponent throw; this path is reachable without authentication.
           throw new HttpError(400, 'Malformed URL')
         }
       })
@@ -102,10 +100,6 @@ export async function pipeSSE(res: http.ServerResponse, source: AsyncIterable<st
   }
 }
 
-/**
- * Buffers a request body. API bodies are small JSON documents, so the limit is far below the proxy's
- * MAX_BODY_SIZE: the body is held in memory, and webhooks are buffered before they are authenticated.
- */
 export function readBody(req: http.IncomingMessage, maxBytes = API_MAX_BODY_BYTES): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const declared = Number(req.headers['content-length'])
@@ -215,14 +209,12 @@ export async function resolveContainerStatus(
   return state.running ? 'running' : 'stopped'
 }
 
-/** Only a dev server started without any secret is open; production refuses to start in that state. */
 function isUnprotectedDevMode(): boolean {
   return IS_DEV && !TOKEN && !JWT_SECRET
 }
 
 function authenticateStaticToken(req: http.IncomingMessage): boolean {
   if (isUnprotectedDevMode()) return true
-  // An empty TOKEN must never match "Bearer ", and without a JWT secret no token may be minted.
   if (!TOKEN || !JWT_SECRET) return false
   const header = Buffer.from(req.headers['authorization'] ?? '')
   const expected = Buffer.from(`Bearer ${TOKEN}`)
@@ -232,7 +224,6 @@ function authenticateStaticToken(req: http.IncomingMessage): boolean {
 
 function authenticate(req: http.IncomingMessage): boolean {
   if (isUnprotectedDevMode()) return true
-  // Fail closed: a JWT "signed" with an empty secret can be forged by anyone.
   if (!JWT_SECRET) return false
   const header = req.headers['authorization'] ?? ''
   if (!header.startsWith(BEARER_PREFIX)) return false
@@ -275,11 +266,6 @@ export { getErrorMessage } from '../errors.ts'
 
 const LOOPBACK_ADDRESSES = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1'])
 
-/**
- * The API only listens on loopback and is reached through zero's own proxy, which overwrites X-Real-IP with
- * the peer address. Without this every caller would share the "127.0.0.1" rate-limit bucket, and anyone could
- * exhaust it for everybody else.
- */
 function clientAddress(req: http.IncomingMessage): string {
   const remote = req.socket.remoteAddress ?? ''
   const realIp = req.headers['x-real-ip']
@@ -287,14 +273,12 @@ function clientAddress(req: http.IncomingMessage): string {
   return remote
 }
 
-/** Answers with an error unless the response has already started (SSE), in which case the stream is closed. */
 function sendError(res: http.ServerResponse, status: number, message: string): void {
   if (res.destroyed) return
   if (res.headersSent) {
     res.end()
     return
   }
-  // The rest of a refused body is never read, so the connection cannot be reused for another request.
   if (status === 413) res.setHeader('Connection', 'close')
   json(res, status, { error: message })
 }
@@ -305,7 +289,6 @@ function respondToFailure(res: http.ServerResponse, err: unknown, isPublicRoute:
     return
   }
   console.error('[api]', err)
-  // Unauthenticated callers get no internals.
   sendError(res, 500, isPublicRoute ? 'Internal error' : getErrorMessage(err))
 }
 
@@ -314,7 +297,6 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse) {
   try {
     dispatch(req, res)
   } catch (err) {
-    // A synchronous throw here would otherwise take the whole process (and every proxied app) down.
     respondToFailure(res, err, isWebhookRequest)
   }
 }

@@ -49,8 +49,6 @@ export async function login(positionals: string[], _flags: Record<string, string
   logInfo('Use with Claude: run "zero mcp add"')
 }
 
-// Besides minting a token, report over the trusted SSH channel whether the server has TLS configured, so the
-// CLI knows when a failing HTTPS connection must not be answered with a downgrade to HTTP.
 const TLS_MARKER = 'zero-tls='
 const DOMAIN_MARKER = 'zero-domain='
 const SSH_COMMAND =
@@ -60,11 +58,6 @@ const SSH_COMMAND =
 const IPV4_PATTERN = /^\d+\.\d+\.\d+\.\d+$/
 const SSH_TARGET_PATTERN = /^[A-Za-z0-9_][A-Za-z0-9_.-]*@[A-Za-z0-9_[][A-Za-z0-9_.:[\]-]*$/
 
-/**
- * `user@host`, nothing else. The target is passed to `ssh` as an argument and is re-read from
- * `.zero/config.json` on every token refresh, so a value such as `-oProxyCommand=…@x` (for example from a
- * config file committed to a cloned repository) would otherwise run arbitrary commands.
- */
 export function isValidSshTarget(ssh: unknown): ssh is string {
   return typeof ssh === 'string' && ssh.length <= 320 && SSH_TARGET_PATTERN.test(ssh)
 }
@@ -76,7 +69,6 @@ function sshExec(ssh: string, command: string): Promise<{ stdout: string; ok: bo
       resolve({ stdout: '', ok: false })
       return
     }
-    // "--" ends option parsing, so the target can never be read as an ssh option.
     const child = spawn('ssh', ['--', ssh, command], { stdio: ['inherit', 'pipe', 'inherit'] })
     let stdout = ''
     child.stdout.on('data', (chunk) => {
@@ -108,7 +100,6 @@ export function parseSshOutput(stdout: string): SshSession | null {
   try {
     const parsed = JSON.parse(jsonLine) as { token?: unknown }
     if (typeof parsed.token !== 'string' || !parsed.token) return null
-    // Mirrors the server: TLS is on when EMAIL is set and DOMAIN is a real domain, not an IP address.
     const domain = lines.find((line) => line.startsWith(DOMAIN_MARKER))?.slice(DOMAIN_MARKER.length) ?? ''
     const isTlsConfigured = lines.includes(`${TLS_MARKER}on`) && domain !== '' && !IPV4_PATTERN.test(domain)
     return { token: parsed.token, isTlsConfigured }
@@ -168,8 +159,6 @@ async function resolveApiUrl(server: string, token: string, isTlsConfigured: boo
   const httpsUrl = `https://${server}`
   if (await tryUrl(httpsUrl, token)) return { kind: 'ok', url: httpsUrl }
 
-  // The server serves HTTPS for a domain once EMAIL is set. If HTTPS then fails, someone may be interfering
-  // with the connection: never hand the token to whoever answers on port 80 instead.
   if (isTlsConfigured && !IPV4_PATTERN.test(server)) return { kind: 'https-required' }
 
   const httpUrl = `http://${server}`

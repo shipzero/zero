@@ -168,7 +168,6 @@ route('POST', '/deploy', async (req, res) => {
       return
     }
 
-    // The name becomes a directory, a container name and a hostname label.
     if (!isValidAppName(appName)) {
       json(res, 400, {
         error: `Invalid app name "${appName}": use letters, digits, ".", "_" and "-" (max 63 characters) or pass --name`

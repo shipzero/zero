@@ -1,10 +1,3 @@
-/**
- * Validation for identifiers that end up in file paths, container names, compose files and hostnames.
- * Everything here is deliberately strict: these values are joined into paths (`/var/lib/zero/compose/<name>`,
- * `<certs>/<domain>.key`) and written into YAML, so separators, dots-only segments and control characters
- * must never get through.
- */
-
 const NAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$/
 const TAG_PATTERN = /^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$/
 const HOST_LABEL = '[a-zA-Z0-9_](?:[a-zA-Z0-9_-]{0,61}[a-zA-Z0-9_])?'
@@ -15,7 +8,6 @@ export function isValidAppName(name: unknown): name is string {
   return typeof name === 'string' && NAME_PATTERN.test(name)
 }
 
-/** Preview labels become part of a hostname (`preview-<label>.<domain>`), a container name and a directory. */
 export function isValidPreviewLabel(label: unknown): label is string {
   return typeof label === 'string' && NAME_PATTERN.test(label)
 }
@@ -24,7 +16,6 @@ export function isValidImageTag(tag: unknown): tag is string {
   return typeof tag === 'string' && TAG_PATTERN.test(tag)
 }
 
-/** A plain hostname: no wildcard, no port, no path, no trailing dot. */
 export function isValidHostname(host: unknown): host is string {
   return typeof host === 'string' && host.length <= MAX_HOSTNAME_LENGTH && HOSTNAME_PATTERN.test(host)
 }

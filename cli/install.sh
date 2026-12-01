@@ -25,8 +25,6 @@ log "Installing zero ${LATEST} (${BINARY})..."
 
 DOWNLOAD_URL="https://github.com/${REPO}/releases/download/${LATEST}/${BINARY}"
 
-# Download into a private directory next to the target, not to a fixed name in the shared /tmp where another
-# local user could swap the file before it is installed.
 mkdir -p "$INSTALL_DIR"
 STAGING_DIR=$(mktemp -d "${INSTALL_DIR}/.install-XXXXXX")
 trap 'rm -rf "$STAGING_DIR"' EXIT
