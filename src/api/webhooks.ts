@@ -3,7 +3,23 @@ import { deploy, deployComposePreview, deployPreview } from '../deploy.ts'
 import { PREVIEW_TTL_MS, WEBHOOK_MAX_BODY_BYTES } from '../env.ts'
 import { buildPreviewDomain, getApp, isComposeApp } from '../state.ts'
 import { isValidImageTag, isValidPreviewLabel } from '../validate.ts'
-import { json, parseJSON, previewExpiresAt, readBody, route } from './router.ts'
+import { json, parseJSON, previewExpiresAt, readBody, recordRequestAuthFailure, route } from './router.ts'
+
+// Unknown apps are verified against this secret so that a missing app and a bad
+// signature are indistinguishable (same status, same body shape, same timing).
+const DUMMY_WEBHOOK_SECRET = crypto.randomBytes(24).toString('hex')
+
+function isValidWebhookSignature(
+  secret: string,
+  signatureHeader: string | string[] | undefined,
+  rawBody: Buffer
+): boolean {
+  if (typeof signatureHeader !== 'string' || signatureHeader === '') return false
+  const expected = `sha256=${crypto.createHmac('sha256', secret).update(rawBody).digest('hex')}`
+  const signatureBuffer = Buffer.from(signatureHeader)
+  const expectedBuffer = Buffer.from(expected)
+  return signatureBuffer.length === expectedBuffer.length && crypto.timingSafeEqual(signatureBuffer, expectedBuffer)
+}
 
 function extractTag(payload: Record<string, unknown>): string | null {
   const pushData = payload['push_data'] as Record<string, unknown> | undefined
@@ -20,25 +36,15 @@ function extractTag(payload: Record<string, unknown>): string | null {
 
 route('POST', '/webhooks/:name', async (req, res, { name }) => {
   const app = getApp(name)
-  if (!app) {
-    json(res, 404, { error: 'Unknown app' })
-    return
-  }
-
-  const signature = req.headers['x-hub-signature-256']
-  if (typeof signature !== 'string' || signature === '') {
-    res.setHeader('Connection', 'close')
-    json(res, 401, { error: 'Missing signature' })
-    return
-  }
-
   const rawBody = await readBody(req, WEBHOOK_MAX_BODY_BYTES)
 
-  const expected = 'sha256=' + crypto.createHmac('sha256', app.webhookSecret).update(rawBody).digest('hex')
-  const signatureBuffer = Buffer.from(signature)
-  const expectedBuffer = Buffer.from(expected)
-  if (signatureBuffer.length !== expectedBuffer.length || !crypto.timingSafeEqual(signatureBuffer, expectedBuffer)) {
-    json(res, 401, { error: 'Invalid signature' })
+  const signature = req.headers['x-hub-signature-256']
+  if (!isValidWebhookSignature(app?.webhookSecret ?? DUMMY_WEBHOOK_SECRET, signature, rawBody) || !app) {
+    // A valid signature requires the app's real secret, so !app can only combine with
+    // an invalid signature: same 401 either way, and it counts against the rate limit.
+    recordRequestAuthFailure(req)
+    res.setHeader('Connection', 'close')
+    json(res, 401, { error: 'Unauthorized' })
     return
   }
 

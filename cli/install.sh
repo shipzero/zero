@@ -24,6 +24,7 @@ fi
 log "Installing zero ${LATEST} (${BINARY})..."
 
 DOWNLOAD_URL="https://github.com/${REPO}/releases/download/${LATEST}/${BINARY}"
+CHECKSUMS_URL="https://github.com/${REPO}/releases/download/${LATEST}/SHA256SUMS"
 
 mkdir -p "$INSTALL_DIR"
 STAGING_DIR=$(mktemp -d "${INSTALL_DIR}/.install-XXXXXX")
@@ -31,6 +32,28 @@ trap 'rm -rf "$STAGING_DIR"' EXIT
 
 curl -fsSL --proto '=https' --tlsv1.2 "$DOWNLOAD_URL" -o "$STAGING_DIR/zero" || err "Download failed. Does the release exist?"
 chmod +x "$STAGING_DIR/zero"
+
+# Integrity check: the release publishes SHA256SUMS; refuse a binary that does not match.
+if curl -fsSL --proto '=https' --tlsv1.2 "$CHECKSUMS_URL" -o "$STAGING_DIR/SHA256SUMS"; then
+  EXPECTED=$(grep " ${BINARY}\$" "$STAGING_DIR/SHA256SUMS" | awk '{print $1}')
+  if [ -z "$EXPECTED" ]; then
+    err "SHA256SUMS does not contain an entry for ${BINARY}"
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    ACTUAL=$(sha256sum "$STAGING_DIR/zero" | awk '{print $1}')
+  elif command -v shasum >/dev/null 2>&1; then
+    ACTUAL=$(shasum -a 256 "$STAGING_DIR/zero" | awk '{print $1}')
+  else
+    err "Neither sha256sum nor shasum available — cannot verify the binary"
+  fi
+  if [ "$ACTUAL" != "$EXPECTED" ]; then
+    err "Checksum mismatch: expected ${EXPECTED}, got ${ACTUAL} — the downloaded binary is not trustworthy. Not installing."
+  fi
+  log "Checksum verified"
+else
+  err "Could not download SHA256SUMS — refusing to install an unverified binary (releases since the checksum introduction publish it)"
+fi
+
 mv "$STAGING_DIR/zero" "$INSTALL_DIR/zero"
 
 log "Installed zero ${LATEST} to ${INSTALL_DIR}/zero"

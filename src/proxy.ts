@@ -6,6 +6,7 @@ import { isWildcardDomain, wildcardFor } from './domains.ts'
 import {
   API_PORT,
   DEV_PORT,
+  DOMAIN,
   MAX_BODY_BYTES,
   PROXY_HEADERS_TIMEOUT_MS,
   PROXY_REQUEST_TIMEOUT_MS,
@@ -103,14 +104,15 @@ export function unrouteApp(app: { domains: string[]; hostPort?: number }) {
 
 function buildForwardHeaders(req: http.IncomingMessage): Record<string, string | string[] | undefined> {
   const clientIp = req.socket.remoteAddress ?? ''
-  const forwardedFor = req.headers['x-forwarded-for']
   const isEncrypted = 'encrypted' in req.socket
 
   const headers: Record<string, string | string[] | undefined> = {}
   for (const [key, value] of Object.entries(req.headers)) {
     if (!HOP_BY_HOP_HEADERS.has(key)) headers[key] = value
   }
-  headers['x-forwarded-for'] = forwardedFor ? `${forwardedFor}, ${clientIp}` : clientIp
+  // zero is the only trusted proxy in front of the app: client-supplied chain
+  // entries are spoofable, so the forwarded-for value is replaced, not extended.
+  headers['x-forwarded-for'] = clientIp
   headers['x-real-ip'] = clientIp
   headers['x-forwarded-proto'] = isEncrypted ? 'https' : 'http'
   return headers
@@ -464,6 +466,18 @@ export function startTLSProxy() {
   return server
 }
 
+/**
+ * The host to redirect an HTTP request to, or null when the Host header does not
+ * belong to this server: only the server's own domain and routed app domains are
+ * redirected, so an attacker-supplied Host cannot turn the server into an open redirector.
+ */
+export function httpsRedirectHost(hostHeader: string | undefined, serverDomain: string): string | null {
+  const host = (hostHeader ?? '').split(':')[0]
+  if (!host || !isValidHostname(host)) return null
+  if (host !== serverDomain && !hasProxyRoute(host)) return null
+  return hostHeader!
+}
+
 export function startHTTPProxy() {
   const server = http.createServer(
     guarded((req, res) => {
@@ -472,8 +486,13 @@ export function startHTTPProxy() {
       if (handleAcmeChallenge(url, res)) return
 
       if (isTLSEnabled()) {
-        const host = req.headers.host ?? ''
-        res.writeHead(301, { Location: `https://${host}${url}` })
+        const target = httpsRedirectHost(req.headers.host, DOMAIN)
+        if (!target) {
+          res.writeHead(421, { 'Content-Type': 'text/plain' })
+          res.end('Misdirected request')
+          return
+        }
+        res.writeHead(301, { Location: `https://${target}${url}` })
         res.end()
         return
       }
