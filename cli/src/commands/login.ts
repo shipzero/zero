@@ -167,9 +167,16 @@ async function resolveApiUrl(server: string, token: string, isTlsConfigured: boo
   return { kind: 'unreachable' }
 }
 
-function ensureGitignore(): void {
+export function ensureGitignore(): void {
   const gitignorePath = path.join(process.cwd(), '.gitignore')
-  if (!fs.existsSync(gitignorePath)) return
+
+  // .zero/config.json holds a 24h JWT for the server: it must never be committed.
+  // Create the .gitignore when the project has none instead of silently leaving the token trackable.
+  if (!fs.existsSync(gitignorePath)) {
+    fs.writeFileSync(gitignorePath, '# zero\n.zero/\n')
+    logInfo('Created .gitignore and added .zero/')
+    return
+  }
 
   const content = fs.readFileSync(gitignorePath, 'utf-8')
   if (content.includes('.zero')) return

@@ -17,9 +17,15 @@ vi.mock('./certs.ts', () => ({
   isTLSEnabled: vi.fn().mockReturnValue(false)
 }))
 
-const { updateProxyRoute, removeProxyRoute, startDevProxy, restoreRoutes, resolveRoute, isOnDemandHost } = await import(
-  './proxy.ts'
-)
+const {
+  updateProxyRoute,
+  removeProxyRoute,
+  startDevProxy,
+  restoreRoutes,
+  resolveRoute,
+  isOnDemandHost,
+  httpsRedirectHost
+} = await import('./proxy.ts')
 
 function makeRequest(port: number, host: string): Promise<{ status: number; body: string }> {
   return new Promise((resolve, reject) => {
@@ -40,6 +46,28 @@ function makeRequest(port: number, host: string): Promise<{ status: number; body
     req.end()
   })
 }
+
+describe('httpsRedirectHost', () => {
+  it('redirects the server domain and routed app domains', () => {
+    updateProxyRoute('app.example.com', 3001)
+    try {
+      expect(httpsRedirectHost('app.example.com', 'zero.example.com')).toBe('app.example.com')
+      expect(httpsRedirectHost('zero.example.com:443', 'zero.example.com')).toBe('zero.example.com:443')
+    } finally {
+      removeProxyRoute('app.example.com')
+    }
+  })
+
+  it('refuses unknown, attacker-controlled, and malformed hosts', () => {
+    expect(httpsRedirectHost('evil.example.net', 'zero.example.com')).toBeNull()
+    expect(httpsRedirectHost('', 'zero.example.com')).toBeNull()
+    expect(httpsRedirectHost(undefined, 'zero.example.com')).toBeNull()
+    // Injection attempts that survive header parsing
+    expect(httpsRedirectHost('zero.example.com\r\nSet-Cookie: x', 'zero.example.com')).toBeNull()
+    expect(httpsRedirectHost('evil host', 'zero.example.com')).toBeNull()
+    expect(httpsRedirectHost('../zero.example.com', 'zero.example.com')).toBeNull()
+  })
+})
 
 describe('proxy route management', () => {
   it('forwards HTTP traffic to the correct backend port', async () => {

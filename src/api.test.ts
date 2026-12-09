@@ -70,7 +70,8 @@ const state = await import('./state.ts')
 const dockerMock = await import('./docker.ts')
 const composeMock = await import('./compose.ts')
 const { signJwt } = await import('./jwt.ts')
-const { parseTail } = await import('./api/router.ts')
+const router = await import('./api/router.ts')
+const { parseTail } = router
 
 // We need to dynamically import api after mocks
 const { startApi } = await import('./api.ts')
@@ -197,6 +198,7 @@ describe('API', () => {
     fs.writeFileSync(process.env.STATE_PATH!, JSON.stringify({ apps: {}, registryAuths: {} }))
     state.loadState()
     vi.clearAllMocks()
+    router.resetAuthFailures()
   })
 
   describe('authentication', () => {
@@ -599,6 +601,25 @@ describe('API', () => {
       expect(res.status).toBe(400)
     })
 
+    it('POST /registry rejects invalid and dangerous server names', async () => {
+      const rejected = ['__proto__', 'constructor', 'not a server', 'registry-.io:5000:6000', 'bad:host']
+      for (const server of rejected) {
+        const res = await request('POST', '/registries', { server, username: 'u', password: 'p' })
+        expect(res.status).toBe(400)
+      }
+      expect(state.getRegistryAuth('__proto__')).toBeUndefined()
+    })
+
+    it('POST /registry accepts host:port registry servers', async () => {
+      const res = await request('POST', '/registries', {
+        server: 'registry.internal:5000',
+        username: 'u',
+        password: 'p'
+      })
+      expect(res.status).toBe(200)
+      expect(state.getRegistryAuth('registry.internal:5000')).toEqual({ username: 'u', password: 'p' })
+    })
+
     it('GET /registry lists servers', async () => {
       state.setRegistryAuth('ghcr.io', { username: 'u', password: 'p' })
       const res = await request('GET', '/registries')
@@ -676,25 +697,31 @@ describe('API', () => {
       expect(res.status).toBe(202)
     })
 
-    it('returns 404 for unknown webhook secret', async () => {
-      const res = await request('POST', '/webhooks/unknown-secret', { push_data: { tag: 'latest' } }, '')
-      expect(res.status).toBe(404)
-    })
-
-    it('rejects webhook without signature', async () => {
-      const app = state.addApp({ name: 'hook-nosig', image: 'nginx', trackTag: 'latest', internalPort: 80, env: {} })
-      const res = await request('POST', `/webhooks/${app.name}`, { push_data: { tag: 'latest' } }, '')
-      expect(res.status).toBe(401)
-      expect((res.body as { error: string }).error).toBe('Missing signature')
-    })
-
-    it('rejects webhook with invalid signature', async () => {
+    it('answers unknown app, missing signature, and invalid signature identically', async () => {
       const app = state.addApp({ name: 'hook-badsig', image: 'nginx', trackTag: 'latest', internalPort: 80, env: {} })
-      const res = await signedWebhookRequest('wrong-secret', `/webhooks/${app.name}`, {
+      const unknown = await signedWebhookRequest('wrong-secret', '/webhooks/does-not-exist', {
         push_data: { tag: 'latest' }
       })
-      expect(res.status).toBe(401)
-      expect((res.body as { error: string }).error).toBe('Invalid signature')
+      const noSignature = await request('POST', `/webhooks/${app.name}`, { push_data: { tag: 'latest' } }, '')
+      const badSignature = await signedWebhookRequest('wrong-secret', `/webhooks/${app.name}`, {
+        push_data: { tag: 'latest' }
+      })
+
+      // App existence must not be enumerable and brute-force answers must be uniform.
+      expect(unknown.status).toBe(401)
+      expect(noSignature.status).toBe(401)
+      expect(badSignature.status).toBe(401)
+      expect((unknown.body as { error: string }).error).toBe('Unauthorized')
+      expect((noSignature.body as { error: string }).error).toBe('Unauthorized')
+      expect((badSignature.body as { error: string }).error).toBe('Unauthorized')
+    })
+
+    it('rate limits repeated webhook failures', async () => {
+      for (let i = 0; i < 10; i++) {
+        await signedWebhookRequest('wrong-secret', '/webhooks/flood', { push_data: { tag: 'latest' } })
+      }
+      const res = await signedWebhookRequest('wrong-secret', '/webhooks/flood', { push_data: { tag: 'latest' } })
+      expect(res.status).toBe(429)
     })
 
     it('ignores when tag does not match tracked tag and no domain', async () => {
@@ -1447,7 +1474,7 @@ describe('API', () => {
     it('does not resolve Object.prototype members as apps', async () => {
       for (const name of ['__proto__', 'constructor', 'toString']) {
         const webhook = await rawRequest('POST', `/webhooks/${name}`, { 'x-hub-signature-256': 'sha256=00' })
-        expect(webhook.status).toBe(404)
+        expect(webhook.status).toBe(401)
         const app = await request('GET', `/apps/${name}`)
         expect(app.status).toBe(404)
       }

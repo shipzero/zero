@@ -262,6 +262,16 @@ function recordAuthFailure(ip: string) {
   authFailures.set(ip, attempts)
 }
 
+/** Records an auth failure from any route (including HMAC-verified webhooks) for rate limiting. */
+export function recordRequestAuthFailure(req: http.IncomingMessage) {
+  recordAuthFailure(clientAddress(req))
+}
+
+/** Test hook: forget recorded auth failures. */
+export function resetAuthFailures() {
+  authFailures.clear()
+}
+
 export { getErrorMessage } from '../errors.ts'
 
 const LOOPBACK_ADDRESSES = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1'])
@@ -309,13 +319,15 @@ function dispatch(req: http.IncomingMessage, res: http.ServerResponse) {
   const isWebhook = url.startsWith('/webhooks/')
   const isAuthToken = url === '/auth/token' && method === 'POST'
 
+  // Rate limiting covers every route, including webhook endpoints (HMAC brute force).
+  if (isRateLimited(clientIp)) {
+    res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '60' })
+    res.end(JSON.stringify({ error: 'Too many requests' }))
+    return
+  }
+
   const isAuthorized = isWebhook || (isAuthToken ? authenticateStaticToken(req) : authenticate(req))
   if (!isAuthorized) {
-    if (isRateLimited(clientIp)) {
-      res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '60' })
-      res.end(JSON.stringify({ error: 'Too many requests' }))
-      return
-    }
     recordAuthFailure(clientIp)
     console.warn(`[api] Auth failure from ${clientIp}: ${method} ${url}`)
     json(res, 401, { error: 'Unauthorized' })
